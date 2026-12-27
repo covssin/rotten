@@ -1,0 +1,36 @@
+{
+  "tested_at": "2026-12-20T19:19:31Z",
+  "python": "3.9.6",
+  "limit": 5,
+  "duration_s": 300.0,
+  "n_files": 6,
+  "total_bytes": 4702,
+  "files": [
+    {
+      "name": "cdx_CC-MAIN-2025-30_cnbc.com.jsonl",
+      "bytes": 0
+    },
+    {
+      "name": "cdx_CC-MAIN-2025-30_fool.com.jsonl",
+      "bytes": 1444
+    },
+    {
+      "name": "cdx_CC-MAIN-2025-30_investopedia.com.jsonl",
+      "bytes": 0
+    },
+    {
+      "name": "cdx_CC-MAIN-2025-30_ir.tesla.com.jsonl",
+      "bytes": 1720
+    },
+    {
+      "name": "cdx_CC-MAIN-2025-30_marketwatch.com.jsonl",
+      "bytes": 0
+    },
+    {
+      "name": "cdx_CC-MAIN-2025-30_seekingalpha.com.jsonl",
+      "bytes": 1538
+    }
+  ],
+  "status": "failed",
+  "error": "timeout after 300s"
+}
