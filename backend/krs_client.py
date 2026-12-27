@@ -118,19 +118,28 @@ class KRSClient:
     async def fetch_company_bundle(
         self,
         krs: str,
-        include_full_history: bool = False,
+        include_full_history: bool = True,
         rejestr: Literal["P", "S"] = "P",
     ) -> dict[str, Any]:
         """
         Pobiera komplet danych dla spółki: OdpisAktualny, opcjonalnie OdpisPelny
-        oraz automatycznie dopytuje Białą Listę VAT (jeśli w KRS jest NIP).
+        (historia zarządu/wspólników) oraz automatycznie dopytuje Białą Listę VAT (jeśli w KRS jest NIP).
         """
         aktualny = await self.fetch_krs_odpis(krs, "OdpisAktualny", rejestr=rejestr)
         parsed = parse_odpis_aktualny(aktualny)
 
         pelny = None
+        historical_relations: list[dict[str, Any]] = []
         if include_full_history:
-            pelny = await self.fetch_krs_odpis(krs, "OdpisPelny", rejestr=rejestr)
+            try:
+                pelny = await self.fetch_krs_odpis(krs, "OdpisPelny", rejestr=rejestr)
+                active_keys = {
+                    (p["dedup_key"], p["role_type"])
+                    for p in parsed["persons_and_relations"]
+                }
+                historical_relations = parse_odpis_pelny_history(pelny, active_keys)
+            except Exception:
+                pelny = None
 
         vat_subject = None
         nip = parsed["company"].get("nip")
@@ -148,6 +157,8 @@ class KRSClient:
         return {
             "company": parsed["company"],
             "persons_and_relations": parsed["persons_and_relations"],
+            "historical_relations": historical_relations,
+            "related_companies": parsed["related_companies"],
             "raw_aktualny": aktualny,
             "raw_pelny": pelny,
             "vat_subject": vat_subject,
@@ -258,11 +269,104 @@ def parse_odpis_aktualny(payload: dict[str, Any]) -> dict[str, Any]:
     for prok in dzial2.get("prokura", []) or []:
         _extract_person(prok, "PROKURENT", prok.get("rodzajProkury"))
 
-    # 4. Wspólnicy (jeśli są ujawnieni w dziale 1)
+    # 4. Wspólnicy (osoby fizyczne oraz spółki-wspólnicy z KRS)
+    related_companies: list[dict[str, Any]] = []
     for wsp in dzial1.get("wspolnicySpzoo", []) or []:
-        _extract_person(wsp, "WSPOLNIK", wsp.get("posiadaneUdzialy"))
+        if wsp.get("imiona") or wsp.get("nazwisko"):
+            _extract_person(wsp, "WSPOLNIK", wsp.get("posiadaneUdzialy"))
+        elif wsp.get("nazwa"):
+            rel_ident = wsp.get("identyfikatory", {}) or {}
+            raw_rel_krs = rel_ident.get("krs") or wsp.get("krs") or wsp.get("nrKRS")
+            if raw_rel_krs:
+                try:
+                    rel_krs = normalize_krs(str(raw_rel_krs))
+                    related_companies.append(
+                        {
+                            "krs": rel_krs,
+                            "name": wsp.get("nazwa"),
+                            "role_type": "WSPOLNIK",
+                            "role_label": wsp.get("posiadaneUdzialy") or "WSPÓLNIK (SPÓŁKA)",
+                        }
+                    )
+                except ValueError:
+                    pass
 
     return {
         "company": company,
         "persons_and_relations": persons_and_relations,
+        "related_companies": related_companies,
     }
+
+
+def _collect_persons_from_list(
+    items: list[dict[str, Any]],
+    role_type: str,
+    label_key: str,
+    out: list[dict[str, Any]],
+) -> None:
+    for item in items or []:
+        if not isinstance(item, dict):
+            continue
+        imiona = item.get("imiona", {})
+        nazwisko = item.get("nazwisko", {})
+        if not isinstance(imiona, dict) or not isinstance(nazwisko, dict):
+            continue
+        first_name = imiona.get("imie") or ""
+        second_name = imiona.get("imieDrugie")
+        last_name = nazwisko.get("nazwiskoICzlon") or ""
+        if nazwisko.get("nazwiskoIICzlon"):
+            last_name = f"{last_name}-{nazwisko['nazwiskoIICzlon']}"
+        if not first_name and not last_name:
+            continue
+        pesel = (item.get("identyfikator") or {}).get("pesel")
+        out.append(
+            {
+                "dedup_key": make_person_dedup_key(first_name, last_name, pesel),
+                "first_name": first_name.strip(),
+                "second_name": second_name.strip() if second_name else None,
+                "last_name": last_name.strip(),
+                "pesel_fragment": pesel,
+                "role_type": role_type,
+                "role_label": item.get(label_key),
+                "source": "KRS_PELNY",
+            }
+        )
+
+
+def parse_odpis_pelny_history(
+    payload: dict[str, Any],
+    active_keys: set[tuple[str, str]],
+) -> list[dict[str, Any]]:
+    """
+    Wyciąga z OdpisPelny historyczne osoby (nieobecne w aktualnym odpisie)
+    z zarządu, rady nadzorczej, prokury oraz wspólników.
+    """
+    odpis = payload.get("odpis", {})
+    dane = odpis.get("dane", {})
+    dzial1 = dane.get("dzial1", {})
+    dzial2 = dane.get("dzial2", {})
+
+    candidates: list[dict[str, Any]] = []
+
+    rep = dzial2.get("reprezentacja")
+    if isinstance(rep, list):
+        for r in rep:
+            _collect_persons_from_list(r.get("sklad", []), "ZARZAD", "funkcjaWOrganie", candidates)
+    elif isinstance(rep, dict):
+        _collect_persons_from_list(rep.get("sklad", []), "ZARZAD", "funkcjaWOrganie", candidates)
+
+    for organ in dzial2.get("organNadzoru", []) or []:
+        _collect_persons_from_list(organ.get("sklad", []), "RADA_NADZORCZA", "funkcjaWOrganie", candidates)
+
+    _collect_persons_from_list(dzial2.get("prokura", []) or [], "PROKURENT", "rodzajProkury", candidates)
+    _collect_persons_from_list(dzial1.get("wspolnicySpzoo", []) or [], "WSPOLNIK", "posiadaneUdzialy", candidates)
+
+    seen: set[tuple[str, str]] = set()
+    historical: list[dict[str, Any]] = []
+    for item in candidates:
+        key = (item["dedup_key"], item["role_type"])
+        if key in active_keys or key in seen:
+            continue
+        seen.add(key)
+        historical.append(item)
+    return historical
